@@ -13,9 +13,15 @@ Upload one WAV of the whole of Side B. The app
   5. plots HTA (lateral) and VTA (vertical) against groove radius.
 
 Requires vta_analyzer_core.py (REV-23 or later) in the same folder as app.py.
+
+REV4: optional second HTA method for the lateral tracks, from the L/R timing
+difference (time lead of R over L, positive = R leads, same sign as the HTA of
+the FM method). Switch on in the sidebar to overlay it on the HTA plot.
+Tracking angle:  sin(HTA) = lead * v / w,  v = 2*pi*R*rpm/60 at the track radius,
+w = effective contact width (default 25 um, experimental).
 """
 
-APP_REV    = "REV3"
+APP_REV    = "REV4"
 APP_SCRIPT = "app.py"
 
 import gc
@@ -271,10 +277,39 @@ def analyse_tracks(tracks, path, fs, core_path, rpm, margin_frac, ds_factor=1, p
             for msg in item["errors"]:
                 st.warning(f"Track {item['index'] + 1} {msg}")
             if item["ch_results"]:
-                results.append({**tracks[item["index"]], "ch_results": item["ch_results"]})
+                results.append({**tracks[item["index"]], "ch_results": item["ch_results"],
+                                "timing": item.get("timing")})
     if progress is not None:
         progress(1.0, "Analysis complete")
     return results
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  HTA FROM L/R TIMING  (second method, lateral tracks)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def timing_angle(lead_us, radius_m, rpm, w_um, offset_us=0.0):
+    """Horizontal tracking angle (deg, positive = R leads) from the L/R time lead.
+    Contact points w apart shift by w*sin(d) along the groove, which moves in
+    time by w*sin(d)/v, so  sin(d) = lead * v / w."""
+    if lead_us is None or not np.isfinite(lead_us):
+        return float("nan")
+    v = 2 * np.pi * radius_m * rpm / 60.0
+    sd = (lead_us - offset_us) * 1e-6 * v / (w_um * 1e-6)
+    return float(np.degrees(np.arcsin(sd))) if abs(sd) <= 1 else float("nan")
+
+
+def timing_points(results, rpm, w_um, offset_us):
+    """(radius_mm, angle_deg, result) for every lateral track that has a timing value."""
+    pts = []
+    for res in results:
+        tm = res.get("timing")
+        if not res["is_lateral"] or not tm:
+            continue
+        ang = timing_angle(tm["lead_us"], res["radius_m"], rpm, w_um, offset_us)
+        if np.isfinite(ang):
+            pts.append((res["radius_mm"], ang, res))
+    return sorted(pts, key=lambda p: p[0], reverse=True)
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -293,7 +328,7 @@ def _style_ax(ax, title, xlabel, ylabel):
     ax.set_xlim(57, 146)
 
 
-def plot_results(results, wav_name, theta_vert, theta_lat, title_rev):
+def plot_results(results, wav_name, theta_vert, theta_lat, title_rev, timing_opts=None):
     fig = plt.figure(figsize=(12, 10), facecolor=DARK)
     gs = GridSpec(2, 1, figure=fig, hspace=0.35, left=0.09, right=0.78, top=0.89, bottom=0.08)
     ax_hta, ax_vta = fig.add_subplot(gs[0]), fig.add_subplot(gs[1])
@@ -335,10 +370,24 @@ def plot_results(results, wav_name, theta_vert, theta_lat, title_rev):
                 ax.plot(xs, ys, color=GROUP_COLORS[grp], linewidth=1.4,
                         linestyle="-" if ch == "L" else ":", alpha=0.6, zorder=3)
 
+    # ── optional second method: HTA from the L/R timing difference ──────────
+    tm_pts = []
+    if timing_opts and timing_opts.get("show"):
+        tm_pts = timing_points(results, timing_opts["rpm"], timing_opts["w_um"], timing_opts["offset_us"])
+        if tm_pts:
+            ax_hta.plot([p[0] for p in tm_pts], [p[1] for p in tm_pts], color=WHITE, linewidth=1.0,
+                        linestyle="--", alpha=0.55, zorder=4)
+            for r_mm, ang, res in tm_pts:
+                ax_hta.scatter(r_mm, ang, marker="D", s=9 ** 2, facecolors=WHITE,
+                               edgecolors=GROUP_COLORS[res["group"]], linewidths=2.0, zorder=6)
+
     for ax, groups in [(ax_hta, "AC"), (ax_vta, "BD")]:
         handles = [mpatches.Patch(color=GROUP_COLORS[g], label=GROUP_NAMES[g]) for g in groups if g in present]
         if ax is ax_hta:
             handles.append(mlines.Line2D([], [], color=GREEN, linestyle=":", linewidth=1.4, label="Baerwald theoretical"))
+            if tm_pts:
+                handles.append(mlines.Line2D([], [], color=WHITE, marker="D", linestyle="--", linewidth=1.0,
+                                             markersize=7, label=f"HTA from L/R timing (w={timing_opts['w_um']:g} µm)"))
         handles += [
             mlines.Line2D([], [], color=WHITE, marker="o", linestyle="None", markersize=7, label="Ch L"),
             mlines.Line2D([], [], color=WHITE, marker="s", linestyle="None", markersize=7, label="Ch R"),
@@ -351,6 +400,9 @@ def plot_results(results, wav_name, theta_vert, theta_lat, title_rev):
                  color=WHITE, fontsize=14, fontweight="bold", y=0.985)
     fig.text(0.5, 0.952, f"WAV: {wav_name}   Groove radii from White & Gust (1982) Table 2   [{title_rev}]",
              ha="center", color=WHITE, fontsize=9)
+    if tm_pts:
+        fig.text(0.5, 0.932, "HTA from L/R timing:  positive = R leads L,  sin(HTA) = lead·v/w",
+                 ha="center", color=WHITE, fontsize=8, alpha=0.8)
     return fig
 
 
@@ -382,6 +434,26 @@ def results_table(results):
                 "Confidence": cr["confidence"],
                 "IM (%)": round(cr["sidebands"]["imd_pct"], 2),
             })
+    return pd.DataFrame(rows)
+
+
+def timing_table(results, rpm, w_um, offset_us):
+    rows = []
+    for i, res in enumerate(results):
+        tm = res.get("timing")
+        if not res["is_lateral"] or not tm:
+            continue
+        fm = [cr["vta_deg"] for cr in res["ch_results"].values()]
+        rows.append({
+            "#": i + 1, "Grp": res["group"], "f_mod (Hz)": res["f_mod"], "Band": res["band"],
+            "R (mm)": round(res["radius_mm"], 1),
+            "Lead R-L (µs)": round(tm["lead_us"], 3), "Scatter (µs)": round(tm["scatter_us"], 3),
+            "Signal match": round(tm["match"], 2), "Blocks ok": f"{tm['n_ok']}/{tm['n']}",
+            "HTA timing (°)": round(timing_angle(tm["lead_us"], res["radius_m"], rpm, w_um, offset_us), 2),
+            "HTA FM L (°)": round(res["ch_results"]["L"]["vta_deg"], 2) if "L" in res["ch_results"] else None,
+            "HTA FM R (°)": round(res["ch_results"]["R"]["vta_deg"], 2) if "R" in res["ch_results"] else None,
+            "HTA FM mean (°)": round(float(np.mean(fm)), 2) if fm else None,
+        })
     return pd.DataFrame(rows)
 
 
@@ -418,6 +490,22 @@ with st.sidebar:
              "All signals of interest are below 5 kHz, so results change very little. "
              "Turn off to analyse at the full recorded rate (needs much more memory).")
     st.markdown("---")
+    st.subheader("HTA from L/R timing")
+    show_timing = st.checkbox(
+        "Overlay HTA from L/R timing (lateral tracks)", value=False,
+        help="Second HTA method: the time lead of R over L (positive = R leads) measured from the "
+             "L/R cross-spectrum of every lateral track, converted to a tracking angle. "
+             "Plotted on the HTA panel next to the FM-method values. Needs no re-run when toggled.")
+    w_um = st.number_input("Effective contact width w (µm)", value=25.0, min_value=1.0, step=1.0,
+                           format="%.1f", disabled=not show_timing,
+                           help="Distance between the two groove-wall contact points along the groove. "
+                                "Scales the timing HTA: angle ≈ lead·v/w. Experimental; tune so the "
+                                "timing HTA matches the FM HTA.")
+    offset_us = st.number_input("Static timing offset (µs)", value=0.0, step=0.1, format="%.2f",
+                                disabled=not show_timing,
+                                help="Subtracted from the measured lead (cartridge/cable/azimuth-independent "
+                                     "offset). Positive = R leads.")
+    st.markdown("---")
     st.markdown("Side B order expected: **A** LAT 400 ×4, **B** VER 400 ×3, "
                 "**C** LAT 200 ×4, **D** VER 200 ×3 (18 dB bands omitted). "
                 "Record flat / bypass, not through RIAA.")
@@ -435,7 +523,7 @@ if st.session_state.get("file_key") != file_key:
     old = st.session_state.pop("wav_path", None)
     if old and os.path.exists(old):
         os.unlink(old)
-    for k in ("tracks_raw", "results", "fig_png"):
+    for k in ("tracks_raw", "results", "fig_png", "fig_key"):
         st.session_state.pop(k, None)
     gc.collect()
     suffix = Path(up.name).suffix or ".wav"
@@ -489,21 +577,34 @@ st.subheader("1 · Detected tracks")
 st.dataframe(tracks_table(tracks), hide_index=True, width="stretch")
 
 st.subheader("2 · Analysis")
+timing_opts = {"show": show_timing, "w_um": float(w_um), "offset_us": float(offset_us), "rpm": float(rpm)}
+
+
+def render_png(results_, name_):
+    fig = plot_results(results_, name_, theta_vert, theta_lat, f"{APP_SCRIPT} {APP_REV}", timing_opts)
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor=DARK)
+    plt.close("all")
+    return buf.getvalue()
+
+
 if st.button("Run VTA / HTA analysis", type="primary"):
     bar = st.progress(0.0, text="Starting…")
     results = analyse_tracks(tracks, wav_path, fs, HERE / core_name, float(rpm), margin_frac, ds_factor,
                              progress=lambda f, m: bar.progress(min(f, 1.0), text=m))
     bar.empty()
     st.session_state["results"] = results
-    fig = plot_results(results, up.name, theta_vert, theta_lat, f"{APP_SCRIPT} {APP_REV}")
-    buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=150, bbox_inches="tight", facecolor=DARK)
-    st.session_state["fig_png"] = buf.getvalue()
-    plt.close("all")
+    st.session_state.pop("fig_key", None)
     gc.collect()
 
 results = st.session_state.get("results")
 if results:
+    # the figure is redrawn from the stored results whenever a plot option changes
+    fig_key = (tuple(sorted(timing_opts.items())), theta_vert, theta_lat)
+    if st.session_state.get("fig_key") != fig_key:
+        st.session_state["fig_png"] = render_png(results, up.name)
+        st.session_state["fig_key"] = fig_key
+        gc.collect()
     st.image(st.session_state["fig_png"], width="stretch")
     df = results_table(results)
     st.dataframe(df, hide_index=True, width="stretch")
@@ -517,3 +618,14 @@ if results:
     if len(low):
         st.caption(f"{len(low)} channel reading(s) have LOW confidence (SNR < 6 dB). "
                    "This is expected close to the reference angle, where the FM deviation is small by design.")
+    if show_timing:
+        st.subheader("3 · HTA from L/R timing (lateral tracks)")
+        tdf = timing_table(results, float(rpm), float(w_um), float(offset_us))
+        if len(tdf):
+            st.dataframe(tdf, hide_index=True, width="stretch")
+            st.download_button("Download timing HTA (CSV)", tdf.to_csv(index=False).encode("utf-8"),
+                               file_name=f"{base}_timing_hta.csv", mime="text/csv")
+            st.caption("Lead = time of R before L, in µs (positive = R leads). Angle = asin(lead·v/w), "
+                       "v = groove speed at the track radius.")
+        else:
+            st.info("No lateral track gave a usable timing value (signal match too low).")
